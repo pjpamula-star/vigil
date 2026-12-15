@@ -81,6 +81,71 @@ public class PowerControllerTests : TempRoot
         Assert.Equal((300u, 180u), _plan.Values[PowerSettings.StandbyIdle]);
     }
 
+    private void SetLeftovers()
+    {
+        // Exactly what "stay awake" writes, with no journal: Vigil's own values left behind.
+        _plan.Values[PowerSettings.LidAction] = (0, 0);
+        _plan.Values[PowerSettings.StandbyIdle] = (0, 0);
+        _plan.Values[PowerSettings.HibernateIdle] = (0, 0);
+    }
+
+    [Fact]
+    public void Leftover_keep_awake_values_are_not_saved_as_originals()
+    {
+        var pc = new PowerController(_plan, JournalPath, useRequests: false);
+        pc.Hold();
+        pc.Release(); // remembers 300/180, lid sleeps, as the last real settings
+
+        SetLeftovers();
+        pc.Hold();
+        pc.Release();
+
+        Assert.Equal((300u, 180u), _plan.Values[PowerSettings.StandbyIdle]);
+        Assert.Equal((1u, 1u), _plan.Values[PowerSettings.LidAction]);
+        Assert.Equal((0u, 0u), _plan.Values[PowerSettings.HibernateIdle]);
+    }
+
+    [Fact]
+    public void Leftovers_with_nothing_remembered_fall_back_to_safe_defaults()
+    {
+        SetLeftovers();
+        var pc = new PowerController(_plan, JournalPath, useRequests: false);
+        pc.Hold();
+        pc.Release();
+
+        Assert.Equal(PowerSettings.SafeDefault(PowerSettings.SleepAfter), _plan.Values[PowerSettings.StandbyIdle]);
+        Assert.Equal(PowerSettings.SafeDefault(PowerSettings.LidSetting), _plan.Values[PowerSettings.LidAction]);
+        Assert.NotEqual(0u, _plan.Values[PowerSettings.StandbyIdle].dc);
+        Assert.NotEqual(0u, _plan.Values[PowerSettings.LidAction].dc);
+    }
+
+    [Fact]
+    public void A_real_never_sleep_choice_is_kept()
+    {
+        // Never sleep when plugged in, but the lid still sleeps: a person's choice, not Vigil's leftovers.
+        _plan.Values[PowerSettings.StandbyIdle] = (0, 180);
+        var pc = new PowerController(_plan, JournalPath, useRequests: false);
+        pc.Hold();
+        pc.Release();
+        Assert.Equal((0u, 180u), _plan.Values[PowerSettings.StandbyIdle]);
+    }
+
+    [Fact]
+    public void An_unreadable_journal_restores_the_remembered_settings()
+    {
+        var pc = new PowerController(_plan, JournalPath, useRequests: false);
+        pc.Hold();
+        pc.Release();
+        pc.Hold();
+        File.WriteAllText(JournalPath, "{ not json");
+
+        var next = new PowerController(_plan, JournalPath, useRequests: false);
+        Assert.True(next.Restore());
+        Assert.False(File.Exists(JournalPath));
+        Assert.Equal((300u, 180u), _plan.Values[PowerSettings.StandbyIdle]);
+        Assert.Equal((1u, 1u), _plan.Values[PowerSettings.LidAction]);
+    }
+
     private sealed class SpyPlan(IPowerPlan inner, Func<bool> journalExists) : IPowerPlan
     {
         public int Writes;

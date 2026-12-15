@@ -27,4 +27,22 @@ public static class PowerSettings
         (HibernateAfter, 0),
         (LidSetting, 0),
     };
+
+    /// <summary>
+    /// What to put back when the plan holds Vigil's own "stay awake" values and nothing better is remembered:
+    /// the lid sleeps, and the PC sleeps after 30 minutes plugged in or 15 on battery.
+    /// </summary>
+    public static (uint ac, uint dc) SafeDefault(Setting s) =>
+        s.Id == LidAction ? (1u, 1u)
+        : s.Id == StandbyIdle ? (1800u, 900u)
+        : (0u, 0u);
+
+    public static string Describe(Setting s, uint ac, uint dc)
+    {
+        string V(uint v) => s.Id == LidAction
+            ? v switch { 0 => "do nothing", 1 => "sleep", 2 => "hibernate", 3 => "shut down", _ => v.ToString() }
+            : s.Id == ProcThrottleMax ? $"{v}%"
+            : v == 0 ? "never" : $"{v / 60.0:0.#} min";
+        return $"{s.Name} {V(ac)} plugged in, {V(dc)} on battery";
+    }
 }

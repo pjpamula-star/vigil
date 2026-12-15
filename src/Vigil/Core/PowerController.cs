@@ -78,10 +78,14 @@ public sealed class PowerController : IDisposable
     public bool CpuCapped { get; private set; }
     public string? LastError { get; private set; }
 
+    private readonly string _baselinePath;
+
     public PowerController(IPowerPlan plan, string journalPath, bool useRequests = true)
     {
         _plan = plan;
         _journalPath = journalPath;
+        // Named after the journal, so demo and test copies (their own journal file) never touch the real one.
+        _baselinePath = Path.ChangeExtension(journalPath, ".remembered.json");
         _useRequests = useRequests;
     }
 
@@ -163,8 +167,17 @@ public sealed class PowerController : IDisposable
             var journal = Json.Load<PowerJournal>(_journalPath);
             if (journal is null)
             {
-                if (File.Exists(_journalPath)) File.Delete(_journalPath); // unreadable; nothing we can do with it
-                return false;
+                if (!File.Exists(_journalPath)) return false;
+                // Unreadable, so the PC may still be set to stay awake: put back the last real settings instead.
+                File.Delete(_journalPath);
+                var remembered = Json.Load<PowerJournal>(_baselinePath);
+                if (remembered is null || remembered.Entries.Count == 0)
+                {
+                    Log.Warn("Power journal was unreadable and no earlier settings are remembered");
+                    return false;
+                }
+                Log.Warn("Power journal was unreadable; putting back the last remembered settings");
+                journal = remembered;
             }
             foreach (var e in journal.Entries)
             {
@@ -179,7 +192,7 @@ public sealed class PowerController : IDisposable
             }
             try { _plan.Apply(_plan.ActiveScheme()); } catch (Exception ex) { Log.Error("Re-applying plan failed", ex); }
             File.Delete(_journalPath);
-            Log.Info($"Restored {journal.Entries.Count} power settings");
+            Log.Info($"Restored {journal.Entries.Count} power settings: {Describe(journal.Entries)}");
             return true;
         }
     }
@@ -197,19 +210,56 @@ public sealed class PowerController : IDisposable
 
         var list = overrides.ToList();
         // 1. Journal the originals (only the first time we touch each setting).
-        foreach (var (setting, _) in list)
+        var fresh = list
+            .Where(o => !journal.Entries.Any(e => e.Setting == o.setting.Id))
+            .Select(o => (o.setting, o.value, now: _plan.Read(journal.Scheme, o.setting)))
+            .ToList();
+        // Every setting already reads exactly the "stay awake" value: these are Vigil's own values, left behind
+        // when an earlier hold was never undone. Saving them as "originals" would make every release keep the
+        // PC awake for good (never sleep, lid does nothing), so use the last real settings instead.
+        var leftovers = fresh.Count > 1 && fresh.All(f => f.now == (f.value, f.value));
+        var remembered = leftovers ? Json.Load<PowerJournal>(_baselinePath) : null;
+        foreach (var (setting, _, now) in fresh)
         {
-            if (journal.Entries.Any(e => e.Setting == setting.Id)) continue;
-            var (ac, dc) = _plan.Read(journal.Scheme, setting);
+            var (ac, dc) = now;
+            if (leftovers)
+            {
+                var r = remembered?.Entries.FirstOrDefault(e => e.Setting == setting.Id);
+                (ac, dc) = r is not null ? (r.Ac, r.Dc) : PowerSettings.SafeDefault(setting);
+            }
             journal.Entries.Add(new JournalEntry { Sub = setting.Sub, Setting = setting.Id, Name = setting.Name, Ac = ac, Dc = dc });
         }
         Json.SaveAtomic(_journalPath, journal);
+        if (leftovers)
+            Log.Warn($"Power plan still had Vigil's stay-awake values; will put back {(remembered is null ? "safe defaults" : "the last real settings")}: {Describe(journal.Entries)}");
+        else if (fresh.Count > 1)
+            RememberRealSettings(journal.Entries.Where(e => fresh.Any(f => f.setting.Id == e.Setting)));
 
         // 2. Only now change anything.
         foreach (var (setting, value) in list)
             _plan.Write(journal.Scheme, setting, value, value);
         _plan.Apply(scheme);
     }
+
+    /// <summary>The user's own settings, read before a hold, kept for when the journal can't be trusted.</summary>
+    private void RememberRealSettings(IEnumerable<JournalEntry> entries)
+    {
+        try
+        {
+            var baseline = Json.Load<PowerJournal>(_baselinePath) ?? new PowerJournal();
+            baseline.CreatedAt = DateTime.Now;
+            foreach (var e in entries)
+            {
+                baseline.Entries.RemoveAll(b => b.Setting == e.Setting);
+                baseline.Entries.Add(new JournalEntry { Sub = e.Sub, Setting = e.Setting, Name = e.Name, Ac = e.Ac, Dc = e.Dc });
+            }
+            Json.SaveAtomic(_baselinePath, baseline);
+        }
+        catch (Exception ex) { Log.Error("Remembering power settings failed", ex); }
+    }
+
+    private static string Describe(IEnumerable<JournalEntry> entries) =>
+        string.Join("; ", entries.Select(e => PowerSettings.Describe(new PowerSettings.Setting(e.Name, e.Sub, e.Setting), e.Ac, e.Dc)));
 
     private void SetRequest(bool on)
     {
